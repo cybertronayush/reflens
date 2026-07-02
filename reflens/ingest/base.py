@@ -233,7 +233,17 @@ def _run_ingest(
         db.commit()
 
         if semantic:
-            _run_semantic_pass(db, embed_model, result, prev_db_path=prev_db_path)
+            # Best-effort: a transient embedding failure (ONNX/OOM/model load)
+            # must not discard the completed lexical+lossless build. Partial
+            # embeddings are safe: the fingerprint is only written on success,
+            # so the next ingest re-embeds cleanly instead of trusting them.
+            try:
+                _run_semantic_pass(db, embed_model, result, prev_db_path=prev_db_path)
+            except Exception as exc:  # noqa: BLE001 — degrade, never abort
+                result.warnings.append(
+                    f"semantic pass failed mid-run ({type(exc).__name__}: {exc}); "
+                    "index kept with lexical search (re-run ingest to retry embeddings)"
+                )
 
         commit_sha = gitmeta.head_sha(src_path) if kind == "dir" else None
         if kind == "dir":

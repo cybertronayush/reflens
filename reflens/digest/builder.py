@@ -382,5 +382,22 @@ def _module_purpose_uncached(
                     if para and not para.startswith("!"):
                         return para[:200]
             except Exception:
-                return None
+                break
+    # Last resort — never leave the purpose blank: synthesize from the module's
+    # sub-package names (an agent gets "contains: data, eval, trainer, utils"
+    # instead of an empty cell it can't act on).
+    subs: list[str] = []
+    seen: set = set()
+    prefix = f"{top}/"
+    for r in all_files:
+        p = r["path"]
+        if p.startswith(prefix) and "/" in p[len(prefix):]:
+            sub = p[len(prefix):].split("/")[0]
+            if sub not in seen:
+                seen.add(sub)
+                subs.append(sub)
+        if len(subs) >= 6:
+            break
+    if subs:
+        return "contains: " + ", ".join(sorted(subs))
     return None

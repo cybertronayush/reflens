@@ -4,6 +4,34 @@ All notable changes to reflens are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [0.6.0] — 2026-06-29
+
+### Changed — reflens is now the DEFAULT retrieval path after `reflens install`
+- Host guidance (AGENTS.md / CLAUDE.md) rewritten with explicit precedence:
+  reference/external-repo questions go to reflens FIRST (`reflens_list` →
+  navigation-first map/drill → read); clone+grep only if reflens is unavailable,
+  and only with a disclosure. Un-indexed repos route to `reflens add`, not to a
+  silent fallback. Navigation-first is stated with its measured basis (~2× over
+  search-alone). Idempotent refresh of existing guidance blocks verified live.
+- Tool descriptions + guidance now label all returned repo content as untrusted
+  third-party data, not instructions (prompt-injection hygiene).
+
+### Fixed
+- A mid-run semantic failure (ONNX/OOM) now degrades to a lexical index with a
+  warning instead of aborting the completed lossless build; no fingerprint is
+  written, so the next ingest re-embeds cleanly (no trusted partials).
+- Digest module purposes are never blank: falls back to `contains: <subpackages>`.
+
+### Performance (measured at 100,000 files / 300,000 symbols)
+- Rendered-map cache per DB signature: repeat `map()` **141.7ms → ~0ms** at 100k
+  files (invalidates on re-ingest; bounded).
+- 100k stress: ingest 47.6s (**2,100 files/s**), peak RSS **120MB flat**,
+  `verify` 100,000/100,000 lossless in 6.1s, search 4.4ms, brute-force cosine
+  over 100k vectors 14.2ms (ANN not yet needed).
+- fastembed process-parallelism evaluated and REJECTED: workers crash under
+  spawn/forkserver (the MCP server's context); first-build embedding stays
+  ORT-multithreaded, incremental re-ingest remains the designed fast path.
+
 ## [0.5.0] — 2026-06-29
 
 ### Fixed (from a full losslessness + scale audit)

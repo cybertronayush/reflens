@@ -116,11 +116,28 @@ class Repo:
         self.close()
 
     # ---- map (Tier-1 digest) --------------------------------------------
+    # Rendered digests are pure f(index contents, args); cache per DB signature
+    # so a long-lived MCP server answers repeat map() calls in ~0ms instead of
+    # re-assembling O(files) structures. Bounded; invalidates on re-ingest.
+    _MAP_CACHE: dict = {}
+    _MAP_CACHE_MAX = 64
+
     def map(
         self, *, level: int = 1, budget_tokens: int = 120_000, path_glob: Optional[str] = None
     ) -> tuple[str, dict[str, Any]]:
+        db_path, sig = self.db.file_signature()
+        key = (db_path, sig, level, budget_tokens, path_glob)
+        if db_path is not None:
+            hit = Repo._MAP_CACHE.get(key)
+            if hit is not None:
+                return hit
         digest = build_digest(self.db, self.blobs, path_glob=path_glob, include_symbols=level >= 1)
-        return render_digest(digest, level=level, budget_tokens=budget_tokens)
+        out = render_digest(digest, level=level, budget_tokens=budget_tokens)
+        if db_path is not None:
+            Repo._MAP_CACHE[key] = out
+            while len(Repo._MAP_CACHE) > Repo._MAP_CACHE_MAX:
+                Repo._MAP_CACHE.pop(next(iter(Repo._MAP_CACHE)))
+        return out
 
     # ---- modules (lightweight nav menu / table of contents) -------------
     def modules(self) -> list[dict[str, Any]]:
