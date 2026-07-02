@@ -9,6 +9,7 @@ when combining heterogeneous rankers.
 from __future__ import annotations
 
 import re
+from collections import OrderedDict
 from typing import Optional
 
 from ..models import Hit
@@ -101,8 +102,18 @@ def _mmr_select(ranked: list[Hit], k: int, lambda_: float = _MMR_LAMBDA) -> list
 # In-process cache of (signature, units, ids, matrix) per DB file. Without it,
 # semantic search re-reads and re-stacks every vector from SQLite on every query —
 # the dominant per-query cost. The signature changes when the index is re-ingested
-# (atomic swap replaces the file), auto-invalidating the cache.
-_VEC_CACHE: dict = {}
+# (atomic swap replaces the file), auto-invalidating the cache. Bounded as a tiny
+# LRU (the DeepSpec `max_open_shards` pattern): each entry can be tens of MB of
+# float32, and a long-lived MCP server may touch many repos over its lifetime.
+_VEC_CACHE: "OrderedDict[str, tuple]" = OrderedDict()
+_VEC_CACHE_MAX = 8
+
+
+def _cache_put(path: str, entry: tuple) -> None:
+    _VEC_CACHE[path] = entry
+    _VEC_CACHE.move_to_end(path)
+    while len(_VEC_CACHE) > _VEC_CACHE_MAX:
+        _VEC_CACHE.popitem(last=False)
 
 
 def _load_vectors(db: Database, np):
@@ -114,6 +125,7 @@ def _load_vectors(db: Database, np):
     if path is not None:
         cached = _VEC_CACHE.get(path)
         if cached is not None and cached[0] == sig:
+            _VEC_CACHE.move_to_end(path)  # LRU touch
             return cached[1], cached[2], cached[3]
     units: list[str] = []
     ids: list[int] = []
@@ -124,7 +136,7 @@ def _load_vectors(db: Database, np):
         mat.append(np.frombuffer(row["vec"], dtype="float32"))
     matrix = np.vstack(mat) if mat else None
     if path is not None:
-        _VEC_CACHE[path] = (sig, units, ids, matrix)
+        _cache_put(path, (sig, units, ids, matrix))
     return units, ids, matrix
 
 

@@ -51,11 +51,19 @@ def _is_pruned(rel: str) -> bool:
 
 
 def _git_tracked_files(root: Path) -> Optional[list[str]]:
+    """Files as the developer sees them: tracked PLUS untracked-unignored.
+
+    `--others --exclude-standard` adds new files that exist on disk but aren't
+    git-added yet — without it they'd be silently invisible (neither indexed nor
+    declared-skipped), violating the lossless-accounting contract. Ignored files
+    stay excluded by design: .gitignore marks them as not-source.
+    """
     if not (root / ".git").exists():
         return None
     try:
         out = subprocess.run(
-            ["git", "-C", str(root), "ls-files", "-z"],
+            ["git", "-C", str(root), "ls-files", "-z",
+             "--cached", "--others", "--exclude-standard"],
             capture_output=True, timeout=60, check=True,
         )
     except (OSError, subprocess.SubprocessError):

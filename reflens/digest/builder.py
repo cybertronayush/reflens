@@ -81,15 +81,20 @@ def _strip_markdown_noise(text: str) -> str:
 
 def _tree_lines(paths: list[str], *, max_depth: int = 2, max_lines: int = 80) -> list[str]:
     """Compact depth-limited tree with per-directory file counts."""
-    # Build nested dir counts.
+    # Build nested dir counts in ONE pass. Descendant totals are accumulated
+    # here too: the previous per-directory `startswith` scan was O(dirs x files)
+    # (~57ms per map() call at 20k files); this is O(total path segments).
     dir_files: dict[str, int] = {}
     children: dict[str, set] = {"": set()}
+    desc_counts: dict[str, int] = {}
     for p in paths:
         segs = p.split("/")
         for d in range(len(segs)):
             prefix = "/".join(segs[:d])
             node = "/".join(segs[: d + 1])
             children.setdefault(prefix, set()).add(node)
+            if d < len(segs) - 1:  # node is an ancestor DIR of this file
+                desc_counts[node] = desc_counts.get(node, 0) + 1
         parent_dir = "/".join(segs[:-1])
         dir_files[parent_dir] = dir_files.get(parent_dir, 0) + 1
 
@@ -110,7 +115,7 @@ def _tree_lines(paths: list[str], *, max_depth: int = 2, max_lines: int = 80) ->
             name = node.split("/")[-1]
             is_directory = node in children and children.get(node)
             if is_directory:
-                count = sum(1 for p in paths if p.startswith(node + "/"))
+                count = desc_counts.get(node, 0)
                 lines.append("  " * depth + f"{name}/  ({count})")
                 if depth + 1 <= max_depth:
                     walk(node, depth + 1)
@@ -137,7 +142,19 @@ def build_digest(
         if (path_glob is None or fnmatch.fnmatch(r["path"], path_glob))
     ]
 
-    tree = _tree_lines([r["path"] for r in selected])
+    # Tree is pure f(indexed paths) — cache per (db signature, glob): rebuilding
+    # prefix strings for 20k paths cost ~40ms per map() call.
+    db_path, db_sig = db.file_signature()
+    tree_key = (db_path, db_sig, path_glob)
+    cached_tree = _TREE_CACHE.get(tree_key) if db_path is not None else None
+    if cached_tree is not None:
+        tree = cached_tree
+    else:
+        tree = _tree_lines([r["path"] for r in selected])
+        if db_path is not None:
+            _TREE_CACHE[tree_key] = tree
+            while len(_TREE_CACHE) > 32:  # bounded: (repo, glob) combos
+                _TREE_CACHE.pop(next(iter(_TREE_CACHE)))
 
     entry_points = [
         r["path"] for r in selected
@@ -238,6 +255,7 @@ def build_digest(
 
 _DECISION_RE = re.compile(r"(adr|/spec/|proposal|decision|/rfc|realignment|architecture|vision)", re.I)
 _REPO_SIGNALS_CACHE: dict = {}
+_TREE_CACHE: dict = {}  # (db_path, sig, glob) -> rendered tree lines
 
 
 def _repo_signals(db: Database, blobs: BlobStore, all_files: list):
@@ -322,7 +340,28 @@ def _conventions(db: Database) -> list[str]:
     return out
 
 
+_MODULE_PURPOSE_CACHE: dict = {}  # db_path -> (sig, {top: purpose})
+
+
 def _module_purpose(
+    top: str, db: Database, blobs: BlobStore, all_files: list
+) -> Optional[str]:
+    """Cached per DB signature: the uncached lookup scans all_files per module
+    (O(modules x files) — ~118ms per map() call at 20k files) for a value that
+    only changes on re-ingest."""
+    path, sig = db.file_signature()
+    if path is None:
+        return _module_purpose_uncached(top, db, blobs, all_files)
+    cached = _MODULE_PURPOSE_CACHE.get(path)
+    if cached is None or cached[0] != sig:
+        cached = (sig, {})
+        _MODULE_PURPOSE_CACHE[path] = cached
+    if top not in cached[1]:
+        cached[1][top] = _module_purpose_uncached(top, db, blobs, all_files)
+    return cached[1][top]
+
+
+def _module_purpose_uncached(
     top: str, db: Database, blobs: BlobStore, all_files: list
 ) -> Optional[str]:
     """One-line purpose for a top-level module: prefer its __init__ module

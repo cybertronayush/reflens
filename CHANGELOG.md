@@ -4,6 +4,32 @@ All notable changes to reflens are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [0.5.0] — 2026-06-29
+
+### Fixed (from a full losslessness + scale audit)
+- **Untracked files are no longer silently invisible.** Git-aware walking used
+  `git ls-files` (tracked only), so a new not-yet-added file was neither indexed
+  nor declared-skipped — silent omission. The walker now sees the directory as
+  the developer does (`--cached --others --exclude-standard`): tracked plus
+  untracked-unignored; `.gitignore`d files stay excluded by design.
+
+### Performance (measured on a 20,003-file stress repo)
+- `map()` hot path at scale: **~214ms → ~25ms (8.5×)**. `_module_purpose` was
+  O(modules × files) per call and `_tree_lines` rebuilt prefix counts per call;
+  both are now signature-keyed-cached, and tree descendant counts are computed
+  in one pass instead of a per-directory scan.
+- `_VEC_CACHE` is now a bounded LRU (8 entries; the DeepSpec `max_open_shards`
+  pattern) — a long-lived MCP server touching many semantic repos no longer
+  grows unboundedly (each entry can be tens of MB).
+
+### Audit results (recorded for the release)
+- Stress: 20k files ingested in 9.7s (**2,053 files/s**), peak RSS **186MB**
+  (flat, streaming), `verify` lossless 20,003/20,003 in 0.9s, exact-token search
+  0.7ms, byte-exact read confirmed.
+- Cold semantic vector load (24k symbols): 76ms / 38MB float32 — an mmap
+  sidecar (DeepSpec `CacheDataset` pattern) is measured-unjustified at this
+  scale and documented as the upgrade path at ~10×.
+
 ## [0.4.0] — 2026-06-29
 
 ### Added

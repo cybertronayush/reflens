@@ -127,6 +127,8 @@ $ reflens verify myref
 
 Every stored file is content-addressed and re-hashed on read; `verify` reconstructs all of them and compares SHA-256. **Directory/git ingests are byte-identical to source.** Repomix `--compress` dumps are lossless *with respect to the dump* (their bodies were already stripped) — reflens detects and warns about this; ingest the directory for true source fidelity.
 
+To be precise about scope: "lossless" means **every indexed file is byte-exact, and every non-indexed file is declared, never silent**. By policy, binary files, files over 2MB (`--max-file-bytes` to change), vendored/generated dirs (`node_modules`, `dist`, …), and `.gitignore`d files are excluded from indexing — each exclusion is reported and counted in `verify`'s completeness accounting. Git-aware walking sees the tree as the developer does: tracked **plus untracked-unignored** files.
+
 The byte-exact store is also fuzz-tested: `tests/test_lossless_fuzz.py` throws random bytes (every size from 0 to 256 KB), pathological inputs (nulls, invalid UTF-8, BOMs), and arbitrary unicode at the blob layer and asserts exact round-trips, content-addressing, and corruption detection (a blob that decompresses to the wrong bytes fails its SHA check instead of returning garbage).
 
 ## Proof: retrieval benchmark (incl. where it loses)
