@@ -12,8 +12,8 @@ All notable changes to reflens are documented here. Format follows
   Explicit `mode=semantic` now errors with an actionable reason; auto/hybrid keep
   lexical hits and add one warning. Load outcomes (including failures) are kept in
   a 4-entry LRU per process: fix the cause, then start a new session or re-run the
-  CLI command to retry. No raw model name or exception text appears in reflens
-  logs or responses.
+  CLI command to retry. The semantic loader and inference diagnostics no longer
+  include the raw model name or exception text in reflens logs or responses.
 
 ### Changed
 - Default model cache is now `~/.reflens/models` (was fastembed's temp-dir

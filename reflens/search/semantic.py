@@ -69,7 +69,7 @@ REASON_NOT_INSTALLED = (
 )
 REASON_LOAD_FAILED = (
     "embedding model failed to load (model cache missing or corrupt, or download "
-    "failed; check REFLENS_MODEL_CACHE / ~/.reflens/models and network); " + _RETRY_HINT
+    "failed; check REFLENS_MODEL_CACHE / FASTEMBED_CACHE_PATH / ~/.reflens/models and network); " + _RETRY_HINT
 )
 REASON_INFERENCE_FAILED = "embedding model failed while embedding the query"
 REASON_NO_VECTORS = (
@@ -158,8 +158,8 @@ def embedder_or_reason(
     One 4-entry LRU remembers load outcomes, failures included, for the life of
     the process (one MCP session or one CLI run): a failed load is not re-attempted
     on every query, and the reason says how to retry (new session / re-run).
-    A missing backend (import failure) is cheap and not remembered. Construction
-    is serialized under the lock, so loads never overlap.
+    A missing backend (import failure) is remembered like any other failed load.
+    Construction is serialized under the lock, so loads never overlap.
     """
     name = model_name or DEFAULT_MODEL
     with _EMBEDDER_LOCK:
@@ -168,8 +168,6 @@ def embedder_or_reason(
             _OUTCOMES.move_to_end(name)
             return hit
         emb, reason = _build_embedder(name)
-        if reason == REASON_NOT_INSTALLED:
-            return None, reason
         _OUTCOMES[name] = (emb, reason)
         while len(_OUTCOMES) > _CACHE_MAX:
             _OUTCOMES.popitem(last=False)
