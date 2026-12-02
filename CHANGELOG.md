@@ -4,6 +4,23 @@ All notable changes to reflens are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/); versioning is
 [SemVer](https://semver.org/).
 
+## [Unreleased]
+
+### Fixed
+- Semantic search silently returned nothing when the embedding model failed to
+  load (fastembed's default cache lives in the OS temp dir, which gets purged).
+  Explicit `mode=semantic` now errors with an actionable reason; auto/hybrid keep
+  lexical hits and add one warning. Load outcomes (including failures) are kept in
+  a 4-entry LRU per process: fix the cause, then start a new session or re-run the
+  CLI command to retry. No raw model name or exception text appears in reflens
+  logs or responses.
+
+### Changed
+- Default model cache is now `~/.reflens/models` (was fastembed's temp-dir
+  default). Precedence: `REFLENS_MODEL_CACHE`, then an existing
+  `FASTEMBED_CACHE_PATH`, then `~/.reflens/models`. Existing caches are never
+  copied or deleted; the model re-downloads once if it is not in the new path.
+
 ## [0.6.0] — 2026-06-29
 
 ### Changed — reflens is now the DEFAULT retrieval path after `reflens install`

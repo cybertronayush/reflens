@@ -241,7 +241,7 @@ def _run_ingest(
                 _run_semantic_pass(db, embed_model, result, prev_db_path=prev_db_path)
             except Exception as exc:  # noqa: BLE001 — degrade, never abort
                 result.warnings.append(
-                    f"semantic pass failed mid-run ({type(exc).__name__}: {exc}); "
+                    f"semantic pass failed mid-run ({type(exc).__name__}); "
                     "index kept with lexical search (re-run ingest to retry embeddings)"
                 )
 

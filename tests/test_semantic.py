@@ -177,30 +177,278 @@ def test_failure_details_never_leak(fake_index, monkeypatch, caplog, capsys):
     assert SENTINEL not in caplog.text
 
 
-def test_failed_load_cooldown_and_recovery(monkeypatch):
+def _real_model_available():
+    """Load the real default model once into the session cache (network on first
+    use). Returns the cache dir."""
     from reflens.search import semantic as sem
 
+    sem._reset_for_tests()
+    emb, reason = sem.embedder_or_reason(None)
+    assert emb is not None, reason
+    sem._reset_for_tests()
+    return sem.model_cache_dir()
+
+
+def test_failure_is_remembered_not_retried_by_clock(monkeypatch):
+    """No timed retry: a failed load stays failed for the process lifetime, even
+    if the cause is repaired and an hour passes; recovery is a new process."""
+    import subprocess
+    import sys
+    import time as _time
+    from pathlib import Path
+
+    from reflens.search import semantic as sem
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(_time, "monotonic", lambda: clock["now"])
     calls = _outage(monkeypatch)
     for _ in range(3):
         emb, reason = sem.embedder_or_reason("m1")
-        assert emb is None and reason
-    assert calls["n"] == 1  # cooldown: no re-load per query
-    t = {"now": 1000.0}
-    monkeypatch.setattr(sem.time, "monotonic", lambda: t["now"])
-    sem._FAILURES["m1"] = (t["now"] - 1, reason)  # cooldown expired
-    sem.embedder_or_reason("m1")
-    assert calls["n"] == 2  # retried without restart
+        assert emb is None and "new session" in reason
+    assert calls["n"] == 1
+    clock["now"] += 3600
+    # repair the constructor WITHOUT clearing state; same resident key stays failed
+    monkeypatch.setattr(sem.Embedder, "__init__", lambda self, n: setattr(self, "model_name", n))
+    emb, reason = sem.embedder_or_reason("m1")
+    assert emb is None and reason == sem.REASON_LOAD_FAILED
+    assert calls["n"] == 1
+    # recovery = a second interpreter with a working loader
+    root = str(Path(sem.__file__).resolve().parents[2])
+    code = (
+        "from reflens.search import semantic as s\n"
+        "s.Embedder.__init__ = lambda self, n: setattr(self, 'model_name', n)\n"
+        "e, r = s.embedder_or_reason('m1'); print(e is not None, r)\n"
+    )
+    out = subprocess.run(
+        [sys.executable, "-c", code], capture_output=True, text=True, timeout=60,
+        env={**__import__("os").environ, "PYTHONPATH": root},
+    )
+    assert out.stdout.strip() == "True None", out.stderr
 
 
-def test_embedder_cache_is_bounded(monkeypatch):
+def test_constructors_never_overlap_and_failure_coalesces(monkeypatch):
+    import threading
+
+    from reflens.search import semantic as sem
+
+    sem._reset_for_tests()
+    state = {"active": 0, "max": 0, "entered": []}
+    gate_a, b_entered, b_ctor = threading.Event(), threading.Event(), threading.Event()
+    guard = threading.Lock()
+
+    def slow(self, name):
+        with guard:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+            state["entered"].append(name)
+        if name == "A":
+            gate_a.wait(10)
+        if name == "B":
+            b_ctor.set()
+        with guard:
+            state["active"] -= 1
+        self.model_name = name
+
+    monkeypatch.setattr(sem.Embedder, "__init__", slow)
+    ta = threading.Thread(target=lambda: sem.embedder_or_reason("A"))
+    ta.start()
+    while "A" not in state["entered"]:
+        threading.Event().wait(0.01)
+
+    def run_b():
+        b_entered.set()
+        sem.embedder_or_reason("B")
+
+    tb = threading.Thread(target=run_b)
+    tb.start()
+    assert b_entered.wait(5)  # B reached the loader entry point
+    assert not b_ctor.wait(0.3)  # but B's constructor cannot start while A holds it
+    gate_a.set()
+    ta.join(10)
+    tb.join(10)
+    assert not ta.is_alive() and not tb.is_alive()
+    assert state["max"] == 1 and set(state["entered"]) == {"A", "B"}
+
+    # 8 callers on one failing cold key: one construction, same controlled failure
+    calls = _outage(monkeypatch)
+    barrier = threading.Barrier(8)
+    results = []
+
+    def caller():
+        barrier.wait(5)
+        results.append(sem.embedder_or_reason("cold"))
+
+    ts = [threading.Thread(target=caller) for _ in range(8)]
+    [t.start() for t in ts]
+    [t.join(10) for t in ts]
+    assert calls["n"] == 1
+    assert results == [(None, sem.REASON_LOAD_FAILED)] * 8
+
+
+def test_outcome_cache_eviction_and_bound(monkeypatch):
+    from reflens.search import semantic as sem
+
+    calls = _outage(monkeypatch)
+    assert sem.embedder_or_reason("A")[0] is None
+    monkeypatch.setattr(sem.Embedder, "__init__", lambda self, n: setattr(self, "model_name", n))
+    for i in range(sem._CACHE_MAX):
+        assert sem.embedder_or_reason(f"other-{i}")[0] is not None  # evicts failed A
+    n_before = calls["n"]
+    emb, reason = sem.embedder_or_reason("A")  # cold again: exactly one reconstruction, healthy
+    assert emb is not None and reason is None and calls["n"] == n_before
+    # failures share the same bound
+    _outage(monkeypatch)
+    for i in range(12):
+        sem.embedder_or_reason(f"bad-{i}")
+    assert len(sem._OUTCOMES) <= sem._CACHE_MAX
+
+
+def test_keyboard_interrupt_leaves_no_state(monkeypatch):
+    import threading
+
+    pytest.importorskip("fastembed")
+    import fastembed
+
     from reflens.search import semantic as sem
 
     sem._reset_for_tests()
 
-    def ok(self, model_name):
-        self.model_name = model_name
+    class Interrupt:
+        def __init__(self, *a, **k):
+            raise KeyboardInterrupt
 
-    monkeypatch.setattr(sem.Embedder, "__init__", ok)
-    for i in range(sem._CACHE_MAX + 3):
-        assert sem.embedder_or_reason(f"model-{i}")[0] is not None
-    assert len(sem._EMBEDDERS) == sem._CACHE_MAX
+    monkeypatch.setattr(fastembed, "TextEmbedding", Interrupt)
+    with pytest.raises(KeyboardInterrupt):
+        sem.embedder_or_reason("kb")
+    assert sem._EMBEDDER_LOCK.acquire(False)  # lock was released
+    sem._EMBEDDER_LOCK.release()
+    assert "kb" not in sem._OUTCOMES
+
+    class Ok:
+        def __init__(self, *a, **k):
+            pass
+
+    monkeypatch.setattr(fastembed, "TextEmbedding", Ok)
+    out = []
+    t = threading.Thread(target=lambda: out.append(sem.embedder_or_reason("kb")))
+    t.start()
+    t.join(10)
+    assert out and out[0][0] is not None
+
+
+def test_unusable_cache_path_degrades_with_warning(fake_index, monkeypatch, tmp_path):
+    pytest.importorskip("fastembed")
+    from reflens.search import semantic as sem
+
+    sem._reset_for_tests()
+    afile = tmp_path / "afile"
+    afile.write_text("x")
+    monkeypatch.setenv("REFLENS_MODEL_CACHE", str(afile / "sub"))  # parent is a regular file
+    reached = []
+    orig = sem.model_cache_dir
+
+    def spy():
+        reached.append(1)
+        return orig()
+
+    monkeypatch.setattr(sem, "model_cache_dir", spy)
+    with Repo.open(fake_index) as r:
+        assert r.db.has_embeddings()
+        hits, warns = r.search_with_diagnostics("helper", k=3)
+        assert hits and len(warns) == 1 and warns[0] == sem.REASON_LOAD_FAILED
+    assert reached  # mkdir path was actually exercised
+
+
+def test_mcp_surface_during_outage(fake_index, monkeypatch):
+    from reflens.mcp.server import handle_call
+
+    _outage(monkeypatch)
+    with Repo.open(fake_index) as r:
+        assert r.db.has_embeddings()
+    base = {"repo": fake_index, "query": "helper"}
+    text, err = handle_call("reflens_search", {**base, "mode": "lexical"})
+    assert not err and "helper" in text and "degraded" not in text
+    text, err = handle_call("reflens_search", {**base, "mode": "semantic"})
+    assert err and "new session" in text and SENTINEL not in text
+    for mode in ("auto", "hybrid"):
+        text, err = handle_call("reflens_search", {**base, "mode": mode})
+        assert not err and "helper" in text
+        assert text.count("degraded") == 1 and "new session" in text
+        assert SENTINEL not in text
+
+
+def test_name_and_exception_sentinels_not_logged(monkeypatch, caplog):
+    from reflens.search import semantic as sem
+
+    caplog.set_level("DEBUG")
+    _outage(monkeypatch, OSError("EXC-SENTINEL-77"))
+    sem.embedder_or_reason("NAME-SENTINEL-42")
+    assert "NAME-SENTINEL-42" not in caplog.text and "EXC-SENTINEL-77" not in caplog.text
+
+
+def test_cache_path_precedence(monkeypatch, tmp_path):
+    from reflens.search import semantic as sem
+
+    a, b = tmp_path / "a", tmp_path / "b"
+    monkeypatch.delenv("REFLENS_MODEL_CACHE", raising=False)
+    monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(a))
+    assert sem.model_cache_dir() == str(a)
+    monkeypatch.setenv("REFLENS_MODEL_CACHE", str(b))
+    assert sem.model_cache_dir() == str(b)  # REFLENS_MODEL_CACHE wins
+    monkeypatch.delenv("REFLENS_MODEL_CACHE")
+    monkeypatch.delenv("FASTEMBED_CACHE_PATH")
+    assert sem.model_cache_dir().endswith("/.reflens/models")
+
+
+def test_model_staged_only_in_fastembed_cache_path_works_offline(sample_repo, monkeypatch, tmp_path):
+    import shutil
+
+    pytest.importorskip("fastembed")
+    pytest.importorskip("numpy")
+    from reflens.search import semantic as sem
+
+    src = _real_model_available()
+    staged = tmp_path / "staged"
+    shutil.copytree(src, staged, symlinks=True)
+    monkeypatch.delenv("REFLENS_MODEL_CACHE", raising=False)
+    monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(staged))
+    monkeypatch.setenv("HF_HUB_OFFLINE", "1")
+    sem._reset_for_tests()
+    assert sem.model_cache_dir() == str(staged)
+    ingest_source("stg", str(sample_repo), semantic=True)
+    with Repo.open("stg") as r:
+        hits, warns = r.search_with_diagnostics("the engine that runs things", k=5, mode="semantic")
+    assert warns == [] and any(h.name == "Engine" and h.source == "semantic" for h in hits)
+
+
+def test_healthy_stdio_wire_smoke(sample_repo, monkeypatch):
+    import json
+    import os
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    pytest.importorskip("fastembed")
+    pytest.importorskip("numpy")
+    from reflens.search import semantic as sem
+
+    _real_model_available()
+    ingest_source("wire", str(sample_repo), semantic=True)
+    root = str(Path(sem.__file__).resolve().parents[2])
+    reqs = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call",
+         "params": {"name": "reflens_search",
+                    "arguments": {"repo": "wire", "query": "the engine that runs things"}}},
+    ]
+    proc = subprocess.run(
+        [sys.executable, "-m", "reflens", "serve"],
+        input="\n".join(json.dumps(x) for x in reqs) + "\n",
+        capture_output=True, text=True, timeout=120,
+        env={**os.environ, "PYTHONPATH": root},
+    )
+    lines = [ln for ln in proc.stdout.splitlines() if ln.strip()]
+    msgs = [json.loads(ln) for ln in lines]  # every stdout line is JSON-RPC
+    assert sorted(m["id"] for m in msgs) == [1, 2]
+    text = msgs[[m["id"] for m in msgs].index(2)]["result"]["content"][0]["text"]
+    assert "Engine" in text and "degraded" not in text

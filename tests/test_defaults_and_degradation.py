@@ -34,13 +34,14 @@ def test_semantic_failure_degrades_to_lexical_not_abort(sample_repo, monkeypatch
         dim = 384
 
         def embed(self, texts):
-            raise RuntimeError("simulated ONNX crash")
+            raise RuntimeError("SENTINEL-ONNX-/private/secret")
 
     import reflens.search.semantic as semantic
     monkeypatch.setattr(semantic, "get_embedder", lambda m=None: BrokenEmbedder())
 
     res = ingest_source("demo", str(sample_repo), semantic=True)  # must NOT raise
     assert any("semantic pass failed" in w for w in res.warnings)
+    assert not any("SENTINEL-ONNX" in w for w in res.warnings)  # type name only, no raw text
     with Repo.open("demo") as r:
         assert r.verify()["ok"] is True               # lossless build survived
         assert r.search("helper", k=5)                 # lexical search works

@@ -15,7 +15,6 @@ from __future__ import annotations
 import logging
 import os
 import threading
-import time
 from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
@@ -46,8 +45,14 @@ def compose_symbol_text(
 def model_cache_dir() -> str:
     """Persistent model cache. fastembed's default is under the OS temp dir,
     which macOS/Linux periodically purge, leaving dangling symlinks and a model
-    that silently fails to load. Override with REFLENS_MODEL_CACHE."""
-    d = os.environ.get("REFLENS_MODEL_CACHE") or str(Path.home() / ".reflens" / "models")
+    that silently fails to load. Precedence: REFLENS_MODEL_CACHE, then an
+    existing FASTEMBED_CACHE_PATH (so already-provisioned caches keep working),
+    then ~/.reflens/models. Caches are never copied or deleted."""
+    d = (
+        os.environ.get("REFLENS_MODEL_CACHE")
+        or os.environ.get("FASTEMBED_CACHE_PATH")
+        or str(Path.home() / ".reflens" / "models")
+    )
     Path(d).mkdir(parents=True, exist_ok=True)
     return d
 
@@ -58,12 +63,13 @@ class SemanticUnavailable(RuntimeError):
 
 
 # Controlled reason strings. Raw exception text is deliberately never surfaced.
+_RETRY_HINT = "fix the cause, then start a new session or re-run the CLI command to retry"
 REASON_NOT_INSTALLED = (
-    "embedding backend not installed (pip install 'reflens[semantic]')"
+    "embedding backend not installed (pip install 'reflens[semantic]'); " + _RETRY_HINT
 )
 REASON_LOAD_FAILED = (
     "embedding model failed to load (model cache missing or corrupt, or download "
-    "failed; check REFLENS_MODEL_CACHE / ~/.reflens/models and network)"
+    "failed; check REFLENS_MODEL_CACHE / ~/.reflens/models and network); " + _RETRY_HINT
 )
 REASON_INFERENCE_FAILED = "embedding model failed while embedding the query"
 REASON_NO_VECTORS = (
@@ -119,19 +125,18 @@ def embed_fingerprint(embedder: Embedder) -> str:
 
 
 _EMBEDDER_LOCK = threading.Lock()
-_CACHE_MAX = 4  # bounded LRU of loaded models, keyed by resolved model name
-_RETRY_COOLDOWN_S = 30.0  # don't re-attempt a failed load on every query
-_EMBEDDERS: "OrderedDict[str, Embedder]" = OrderedDict()
-_FAILURES: dict = {}  # resolved model name -> (retry_not_before_monotonic, reason)
+_CACHE_MAX = 4  # one bounded LRU of load outcomes (successes AND failures)
+_OUTCOMES: "OrderedDict[str, tuple]" = OrderedDict()  # name -> (embedder|None, reason|None)
 
 
 def _reset_for_tests() -> None:
     with _EMBEDDER_LOCK:
-        _EMBEDDERS.clear()
-        _FAILURES.clear()
+        _OUTCOMES.clear()
 
 
 def _build_embedder(name: str) -> "tuple[Optional[Embedder], Optional[str]]":
+    # Logs carry only controlled text and the exception type: never the model
+    # name or raw exception text (either may embed paths or content).
     try:
         import numpy  # noqa: F401  (required for storage/search)
         import fastembed  # noqa: F401
@@ -141,7 +146,7 @@ def _build_embedder(name: str) -> "tuple[Optional[Embedder], Optional[str]]":
     try:
         return Embedder(name), None
     except Exception as e:
-        _log.warning("semantic model %s failed to load (%s)", name, type(e).__name__)
+        _log.warning("semantic embedding model failed to load (%s)", type(e).__name__)
         return None, REASON_LOAD_FAILED
 
 
@@ -150,30 +155,25 @@ def embedder_or_reason(
 ) -> "tuple[Optional[Embedder], Optional[str]]":
     """Return ``(embedder, None)`` or ``(None, reason)``.
 
-    Successes are cached (bounded LRU). A failure is remembered per model for a
-    short cooldown, so a purged cache doesn't make every query on the serial MCP
-    loop re-attempt a slow load, yet a fix (or restored network) is picked up
-    after the cooldown without a restart. Same-model concurrent loads coalesce:
-    the lock is held through the load, and waiters see the cached result/failure.
+    One 4-entry LRU remembers load outcomes, failures included, for the life of
+    the process (one MCP session or one CLI run): a failed load is not re-attempted
+    on every query, and the reason says how to retry (new session / re-run).
+    A missing backend (import failure) is cheap and not remembered. Construction
+    is serialized under the lock, so loads never overlap.
     """
     name = model_name or DEFAULT_MODEL
     with _EMBEDDER_LOCK:
-        emb = _EMBEDDERS.get(name)
-        if emb is not None:
-            _EMBEDDERS.move_to_end(name)
-            return emb, None
-        failed = _FAILURES.get(name)
-        if failed is not None and time.monotonic() < failed[0]:
-            return None, failed[1]
+        hit = _OUTCOMES.get(name)
+        if hit is not None:
+            _OUTCOMES.move_to_end(name)
+            return hit
         emb, reason = _build_embedder(name)
-        if emb is None:
-            _FAILURES[name] = (time.monotonic() + _RETRY_COOLDOWN_S, reason)
+        if reason == REASON_NOT_INSTALLED:
             return None, reason
-        _FAILURES.pop(name, None)
-        _EMBEDDERS[name] = emb
-        while len(_EMBEDDERS) > _CACHE_MAX:
-            _EMBEDDERS.popitem(last=False)
-        return emb, None
+        _OUTCOMES[name] = (emb, reason)
+        while len(_OUTCOMES) > _CACHE_MAX:
+            _OUTCOMES.popitem(last=False)
+        return emb, reason
 
 
 def get_embedder(model_name: Optional[str] = None) -> Optional[Embedder]:
