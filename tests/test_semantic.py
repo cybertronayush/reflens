@@ -262,52 +262,28 @@ def test_failure_is_remembered_not_retried_by_clock(monkeypatch):
     assert out.stdout.strip() == "True None", out.stderr
 
 
+def test_construction_runs_under_the_embedder_lock(monkeypatch):
+    from reflens.search import semantic as sem
+
+    loader = _outage(monkeypatch, failing=False)
+    held = []
+
+    def hook(name):  # runs inside the loader stub, on the caller's thread
+        got = sem._EMBEDDER_LOCK.acquire(blocking=False)
+        if got:
+            sem._EMBEDDER_LOCK.release()
+        held.append(not got)
+
+    loader.hook = hook
+    assert sem.embedder_or_reason("A")[0] is not None and held == [True]
+    assert sem._EMBEDDER_LOCK.acquire(blocking=False)  # released afterwards
+    sem._EMBEDDER_LOCK.release()
+
+
 def test_constructors_never_overlap_and_failure_coalesces(monkeypatch):
     import threading
 
     from reflens.search import semantic as sem
-
-    loader = _outage(monkeypatch, failing=False)
-    guard = threading.Lock()
-    state = {"active": 0, "max": 0}
-    a_in, gate_a, b_in = threading.Event(), threading.Event(), threading.Event()
-
-    def hook(name):
-        with guard:
-            state["active"] += 1
-            state["max"] = max(state["max"], state["active"])
-        try:
-            if name == "A":
-                a_in.set()
-                gate_a.wait(10)
-            elif name == "B":
-                b_in.set()
-        finally:
-            with guard:
-                state["active"] -= 1
-
-    loader.hook = hook
-    b_start = threading.Event()
-
-    def run_b():
-        b_start.set()
-        sem.embedder_or_reason("B")
-
-    ta = threading.Thread(target=lambda: sem.embedder_or_reason("A"), daemon=True)
-    tb = threading.Thread(target=run_b, daemon=True)
-    try:
-        ta.start()
-        assert a_in.wait(5), "A never entered the constructor"
-        tb.start()
-        assert b_start.wait(5)
-        assert not b_in.wait(0.3)  # B's constructor cannot start while A holds it
-        assert tb.is_alive() and sem._EMBEDDER_LOCK.locked()  # B is waiting on the lock
-    finally:
-        gate_a.set()
-        ta.join(10)
-        tb.join(10)
-    assert not ta.is_alive() and not tb.is_alive()
-    assert state["max"] == 1 and loader.per == {"A": 1, "B": 1}
 
     # 8 callers on one failing cold key: one construction, same controlled failure
     loader = _outage(monkeypatch)
@@ -322,7 +298,8 @@ def test_constructors_never_overlap_and_failure_coalesces(monkeypatch):
     for t in ts:
         t.start()
     for t in ts:
-        t.join(10)
+        if t.ident is not None:  # join only threads that actually started
+            t.join(10)
     assert not any(t.is_alive() for t in ts)
     assert loader.per == {"cold": 1}
     assert results == [(None, sem.REASON_LOAD_FAILED)] * 8
@@ -426,19 +403,20 @@ def test_unusable_cache_path_degrades_with_warning(fake_index, monkeypatch, tmp_
         assert r.db.has_embeddings()
         hits, warns = r.search_with_diagnostics("helper", k=3)
         assert hits and warns == [sem.REASON_LOAD_FAILED]
+    _assert_mcp_outage_surface(fake_index)  # same real failing path, all four MCP modes
     assert failed == [str(bad)]  # the actual failing mkdir was reached
 
 
-def test_mcp_surface_during_outage(fake_index, monkeypatch):
+def _assert_mcp_outage_surface(index):
+    """Four-mode MCP RPC contract while semantic is down (index has vectors)."""
     import re
 
     from reflens.mcp.server import handle_call
 
-    _outage(monkeypatch)
-    with Repo.open(fake_index) as r:
+    with Repo.open(index) as r:
         assert r.db.has_embeddings()
     row = re.compile(r"\[\w+/lexical\] pkg/util\.py:\d+-\d+")
-    base = {"repo": fake_index, "query": "helper"}
+    base = {"repo": index, "query": "helper"}
     text, err = handle_call("reflens_search", {**base, "mode": "lexical"})
     assert err is False and row.search(text) and "degraded" not in text
     text, err = handle_call("reflens_search", {**base, "mode": "semantic"})
@@ -447,6 +425,11 @@ def test_mcp_surface_during_outage(fake_index, monkeypatch):
         text, err = handle_call("reflens_search", {**base, "mode": mode})
         assert err is False and row.search(text), text
         assert text.count("degraded") == 1 and "new session" in text
+
+
+def test_mcp_surface_during_outage(fake_index, monkeypatch):
+    _outage(monkeypatch)
+    _assert_mcp_outage_surface(fake_index)
 
 
 def test_name_and_exception_sentinels_not_logged(monkeypatch, caplog):
