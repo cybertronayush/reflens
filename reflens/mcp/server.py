@@ -210,9 +210,16 @@ def _fmt_modules(repo: str, mods: list) -> str:
     return "\n".join(out)
 
 
+def _semantic_warning() -> str:
+    from ..search.semantic import last_error
+
+    err = last_error()
+    return f"\n\n⚠ semantic search unavailable, results are lexical-only: {err}" if err else ""
+
+
 def _fmt_search(repo: str, query: str, hits: list, mode: str) -> str:
     if not hits:
-        return f'No results for "{query}" in {repo}.'
+        return f'No results for "{query}" in {repo}.' + _semantic_warning()
     out = [f'{len(hits)} results for "{query}" in {repo} (mode={mode}):', ""]
     for i, h in enumerate(hits, 1):
         head = h.snippet.split("\n", 1)[0][:140]
@@ -220,7 +227,7 @@ def _fmt_search(repo: str, query: str, hits: list, mode: str) -> str:
         out.append(f"   {head}")
     out.append("")
     out.append('→ reflens_read(repo, "<path>", start, end) for byte-exact source.')
-    return "\n".join(out)
+    return "\n".join(out) + _semantic_warning()
 
 
 def _fmt_read(res: dict) -> str:

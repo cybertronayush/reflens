@@ -149,7 +149,7 @@ def _snippet(text: str) -> str:
 
 
 def _semantic_symbol_hits(
-    db: Database, query: str, limit: int, model: Optional[str]
+    db: Database, query: str, limit: int, model: Optional[str], strict: bool = False
 ) -> list[Hit]:
     """Rank symbols by cosine over the symbol-surface embeddings -> Hit list."""
     if not db.has_embeddings():
@@ -158,10 +158,15 @@ def _semantic_symbol_hits(
         import numpy as np  # type: ignore
     except Exception:
         return []
-    from .semantic import get_embedder
+    from .semantic import SemanticUnavailable, get_embedder, last_error
 
     embedder = get_embedder(model)
     if embedder is None:
+        if strict:
+            raise SemanticUnavailable(
+                f"semantic search unavailable: {last_error()}. "
+                "Index has vectors; fix the backend or use mode='lexical'."
+            )
         return []
     units, ids, matrix = _load_vectors(db, np)
     if matrix is None or not ids:
@@ -223,7 +228,7 @@ def search(
         ])
 
     if use_semantic:
-        sem = _semantic_symbol_hits(db, query, pool, embed_model)
+        sem = _semantic_symbol_hits(db, query, pool, embed_model, strict=(mode == "semantic"))
         if sem:
             ranked_lists.append(sem)
 

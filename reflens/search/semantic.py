@@ -12,9 +12,13 @@ it (embeddings.vec is contiguous float32).
 
 from __future__ import annotations
 
-import functools
+import logging
+import os
 import threading
+from pathlib import Path
 from typing import Optional
+
+_log = logging.getLogger("reflens.semantic")
 
 DEFAULT_MODEL = "BAAI/bge-small-en-v1.5"
 
@@ -37,11 +41,24 @@ def compose_symbol_text(
     return text or (str(name) if name else "")
 
 
+def model_cache_dir() -> str:
+    """Persistent model cache. fastembed's default is under the OS temp dir,
+    which macOS/Linux periodically purge, leaving dangling symlinks and a model
+    that silently fails to load. Override with REFLENS_MODEL_CACHE."""
+    d = os.environ.get("REFLENS_MODEL_CACHE") or str(Path.home() / ".reflens" / "models")
+    Path(d).mkdir(parents=True, exist_ok=True)
+    return d
+
+
+class SemanticUnavailable(RuntimeError):
+    """Index has vectors but the embedding backend cannot be loaded."""
+
+
 class Embedder:
     def __init__(self, model_name: str) -> None:
         from fastembed import TextEmbedding  # type: ignore
 
-        self._model = TextEmbedding(model_name=model_name)
+        self._model = TextEmbedding(model_name=model_name, cache_dir=model_cache_dir())
         self.model_name = model_name
         self._dim: Optional[int] = None
 
@@ -81,27 +98,47 @@ def embed_fingerprint(embedder: Embedder) -> str:
 
 
 _EMBEDDER_LOCK = threading.Lock()
+_EMBEDDERS: dict = {}
+_LAST_ERROR: Optional[str] = None
 
 
-@functools.lru_cache(maxsize=4)
+def last_error() -> Optional[str]:
+    """Why the embedder is unavailable (None if the last attempt succeeded)."""
+    return _LAST_ERROR
+
+
 def _build_embedder(model_name: Optional[str]) -> Optional[Embedder]:
+    global _LAST_ERROR
     try:
         import numpy  # noqa: F401  (required for storage/search)
         import fastembed  # noqa: F401
-    except Exception:
+    except Exception as e:
+        _LAST_ERROR = f"embedding backend not installed ({type(e).__name__}: {e})"
+        _log.warning("semantic search disabled: %s", _LAST_ERROR)
         return None
     try:
-        return Embedder(model_name or DEFAULT_MODEL)
-    except Exception:
+        emb = Embedder(model_name or DEFAULT_MODEL)
+        _LAST_ERROR = None
+        return emb
+    except Exception as e:
+        _LAST_ERROR = f"embedding model failed to load ({type(e).__name__}: {e})"
+        _log.warning("semantic search disabled: %s", _LAST_ERROR)
         return None
 
 
 def get_embedder(model_name: Optional[str] = None) -> Optional[Embedder]:
-    """Return a (cached) Embedder, or None if the optional backend isn't installed.
+    """Return a (cached) Embedder, or None if the backend/model can't be loaded
+    (reason in ``last_error()``).
 
-    Cached so the long-lived MCP server loads the ONNX model once, not per query.
-    The lock serializes construction so the background pre-warm thread and a
-    concurrent first query can't both load the model (single load, not double).
+    Only successes are cached, so a transient failure (model cache purged,
+    network down during first download) is retried on the next call instead of
+    poisoning the long-lived MCP server until restart. The lock serializes
+    construction so the pre-warm thread and a first query can't double-load.
     """
     with _EMBEDDER_LOCK:
-        return _build_embedder(model_name)
+        emb = _EMBEDDERS.get(model_name)
+        if emb is None:
+            emb = _build_embedder(model_name)
+            if emb is not None:
+                _EMBEDDERS[model_name] = emb
+        return emb
