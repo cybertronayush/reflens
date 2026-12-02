@@ -210,16 +210,16 @@ def _fmt_modules(repo: str, mods: list) -> str:
     return "\n".join(out)
 
 
-def _semantic_warning() -> str:
-    from ..search.semantic import last_error
+def _warning_footer(warnings: list) -> str:
+    if not warnings:
+        return ""
+    return "\n\n⚠ semantic search degraded for this query, results are lexical-only: " + "; ".join(warnings)
 
-    err = last_error()
-    return f"\n\n⚠ semantic search unavailable, results are lexical-only: {err}" if err else ""
 
-
-def _fmt_search(repo: str, query: str, hits: list, mode: str) -> str:
+def _fmt_search(repo: str, query: str, hits: list, mode: str, warnings: list | None = None) -> str:
+    warnings = warnings or []
     if not hits:
-        return f'No results for "{query}" in {repo}.' + _semantic_warning()
+        return f'No results for "{query}" in {repo}.' + _warning_footer(warnings)
     out = [f'{len(hits)} results for "{query}" in {repo} (mode={mode}):', ""]
     for i, h in enumerate(hits, 1):
         head = h.snippet.split("\n", 1)[0][:140]
@@ -227,7 +227,7 @@ def _fmt_search(repo: str, query: str, hits: list, mode: str) -> str:
         out.append(f"   {head}")
     out.append("")
     out.append('→ reflens_read(repo, "<path>", start, end) for byte-exact source.')
-    return "\n".join(out) + _semantic_warning()
+    return "\n".join(out) + _warning_footer(warnings)
 
 
 def _fmt_read(res: dict) -> str:
@@ -308,11 +308,11 @@ def handle_call(name: str, args: dict[str, Any]) -> tuple[str, bool]:
             query = args.get("query", "")
             mode = args.get("mode", "auto")
             with Repo.open(repo_name) as r:
-                hits = r.search(
+                hits, warnings = r.search_with_diagnostics(
                     query, k=int(args.get("k", 10)), mode=mode,
                     diversify=bool(args.get("diversify", False)),
                 )
-            return _fmt_search(repo_name, query, hits, mode), False
+            return _fmt_search(repo_name, query, hits, mode, warnings), False
 
         if name == "reflens_read":
             target = args.get("target")

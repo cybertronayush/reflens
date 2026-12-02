@@ -2,6 +2,6 @@
 
 from __future__ import annotations
 
-from .hybrid import search
+from .hybrid import search, search_with_diagnostics
 
-__all__ = ["search"]
+__all__ = ["search", "search_with_diagnostics"]

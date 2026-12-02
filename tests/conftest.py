@@ -3,11 +3,24 @@ from __future__ import annotations
 import pytest
 
 
+@pytest.fixture(scope="session")
+def _session_model_cache(tmp_path_factory):
+    # One throwaway cache per test session: tests never read or write the user's
+    # real ~/.reflens/models, and a real model downloads at most once per run.
+    return str(tmp_path_factory.mktemp("reflens-models"))
+
+
 @pytest.fixture(autouse=True)
-def isolated_home(tmp_path, monkeypatch):
-    """Point REFLENS_HOME at a temp dir so tests never touch real state."""
+def isolated_home(tmp_path, monkeypatch, _session_model_cache):
+    """Point REFLENS_HOME and REFLENS_MODEL_CACHE at temp dirs so tests never
+    touch real state, and start each test with a clean embedder cache."""
     monkeypatch.setenv("REFLENS_HOME", str(tmp_path / "reflens-home"))
+    monkeypatch.setenv("REFLENS_MODEL_CACHE", _session_model_cache)
+    from reflens.search import semantic
+
+    semantic._reset_for_tests()
     yield
+    semantic._reset_for_tests()
 
 
 @pytest.fixture

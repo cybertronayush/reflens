@@ -15,6 +15,8 @@ from __future__ import annotations
 import logging
 import os
 import threading
+import time
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -51,7 +53,26 @@ def model_cache_dir() -> str:
 
 
 class SemanticUnavailable(RuntimeError):
-    """Index has vectors but the embedding backend cannot be loaded."""
+    """Semantic search cannot run. The message is a controlled, actionable reason
+    (never raw dependency exception text, which may embed paths or content)."""
+
+
+# Controlled reason strings. Raw exception text is deliberately never surfaced.
+REASON_NOT_INSTALLED = (
+    "embedding backend not installed (pip install 'reflens[semantic]')"
+)
+REASON_LOAD_FAILED = (
+    "embedding model failed to load (model cache missing or corrupt, or download "
+    "failed; check REFLENS_MODEL_CACHE / ~/.reflens/models and network)"
+)
+REASON_INFERENCE_FAILED = "embedding model failed while embedding the query"
+REASON_NO_VECTORS = (
+    "this index has no semantic vectors; re-ingest with semantic enabled "
+    "(reflens add ... --semantic)"
+)
+REASON_DIM_MISMATCH = (
+    "index vectors do not match the loaded embedding model; re-ingest with semantic enabled"
+)
 
 
 class Embedder:
@@ -98,47 +119,64 @@ def embed_fingerprint(embedder: Embedder) -> str:
 
 
 _EMBEDDER_LOCK = threading.Lock()
-_EMBEDDERS: dict = {}
-_LAST_ERROR: Optional[str] = None
+_CACHE_MAX = 4  # bounded LRU of loaded models, keyed by resolved model name
+_RETRY_COOLDOWN_S = 30.0  # don't re-attempt a failed load on every query
+_EMBEDDERS: "OrderedDict[str, Embedder]" = OrderedDict()
+_FAILURES: dict = {}  # resolved model name -> (retry_not_before_monotonic, reason)
 
 
-def last_error() -> Optional[str]:
-    """Why the embedder is unavailable (None if the last attempt succeeded)."""
-    return _LAST_ERROR
+def _reset_for_tests() -> None:
+    with _EMBEDDER_LOCK:
+        _EMBEDDERS.clear()
+        _FAILURES.clear()
 
 
-def _build_embedder(model_name: Optional[str]) -> Optional[Embedder]:
-    global _LAST_ERROR
+def _build_embedder(name: str) -> "tuple[Optional[Embedder], Optional[str]]":
     try:
         import numpy  # noqa: F401  (required for storage/search)
         import fastembed  # noqa: F401
     except Exception as e:
-        _LAST_ERROR = f"embedding backend not installed ({type(e).__name__}: {e})"
-        _log.warning("semantic search disabled: %s", _LAST_ERROR)
-        return None
+        _log.warning("semantic backend unavailable: not installed (%s)", type(e).__name__)
+        return None, REASON_NOT_INSTALLED
     try:
-        emb = Embedder(model_name or DEFAULT_MODEL)
-        _LAST_ERROR = None
-        return emb
+        return Embedder(name), None
     except Exception as e:
-        _LAST_ERROR = f"embedding model failed to load ({type(e).__name__}: {e})"
-        _log.warning("semantic search disabled: %s", _LAST_ERROR)
-        return None
+        _log.warning("semantic model %s failed to load (%s)", name, type(e).__name__)
+        return None, REASON_LOAD_FAILED
+
+
+def embedder_or_reason(
+    model_name: Optional[str] = None,
+) -> "tuple[Optional[Embedder], Optional[str]]":
+    """Return ``(embedder, None)`` or ``(None, reason)``.
+
+    Successes are cached (bounded LRU). A failure is remembered per model for a
+    short cooldown, so a purged cache doesn't make every query on the serial MCP
+    loop re-attempt a slow load, yet a fix (or restored network) is picked up
+    after the cooldown without a restart. Same-model concurrent loads coalesce:
+    the lock is held through the load, and waiters see the cached result/failure.
+    """
+    name = model_name or DEFAULT_MODEL
+    with _EMBEDDER_LOCK:
+        emb = _EMBEDDERS.get(name)
+        if emb is not None:
+            _EMBEDDERS.move_to_end(name)
+            return emb, None
+        failed = _FAILURES.get(name)
+        if failed is not None and time.monotonic() < failed[0]:
+            return None, failed[1]
+        emb, reason = _build_embedder(name)
+        if emb is None:
+            _FAILURES[name] = (time.monotonic() + _RETRY_COOLDOWN_S, reason)
+            return None, reason
+        _FAILURES.pop(name, None)
+        _EMBEDDERS[name] = emb
+        while len(_EMBEDDERS) > _CACHE_MAX:
+            _EMBEDDERS.popitem(last=False)
+        return emb, None
 
 
 def get_embedder(model_name: Optional[str] = None) -> Optional[Embedder]:
-    """Return a (cached) Embedder, or None if the backend/model can't be loaded
-    (reason in ``last_error()``).
-
-    Only successes are cached, so a transient failure (model cache purged,
-    network down during first download) is retried on the next call instead of
-    poisoning the long-lived MCP server until restart. The lock serializes
-    construction so the pre-warm thread and a first query can't double-load.
-    """
-    with _EMBEDDER_LOCK:
-        emb = _EMBEDDERS.get(model_name)
-        if emb is None:
-            emb = _build_embedder(model_name)
-            if emb is not None:
-                _EMBEDDERS[model_name] = emb
-        return emb
+    """Return a (cached) Embedder, or None if the optional backend isn't usable.
+    Use ``embedder_or_reason`` when the failure reason matters."""
+    return embedder_or_reason(model_name)[0]

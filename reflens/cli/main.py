@@ -101,13 +101,18 @@ def _cmd_modules(args: argparse.Namespace) -> int:
     return 0
 
 
+from ..search.semantic import SemanticUnavailable  # noqa: E402
+
+
 def _cmd_search(args: argparse.Namespace) -> int:
     with Repo.open(args.name) as r:
-        hits = r.search(args.query, k=args.k, mode=args.mode)
-    from ..search.semantic import last_error
-
-    if last_error():
-        print(f"warning: semantic search unavailable, lexical-only: {last_error()}", file=sys.stderr)
+        try:
+            hits, warnings = r.search_with_diagnostics(args.query, k=args.k, mode=args.mode)
+        except SemanticUnavailable as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 1
+    for w in warnings:
+        print(f"warning: semantic search degraded, results are lexical-only: {w}", file=sys.stderr)
     if args.json:
         print(json.dumps([h.__dict__ for h in hits], indent=2))
         return 0

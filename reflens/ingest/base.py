@@ -438,16 +438,14 @@ def _run_semantic_pass(
     prev_db_path: Optional[Path] = None,
 ) -> None:
     try:
-        from ..search.semantic import compose_symbol_text, embed_fingerprint, get_embedder
+        from ..search.semantic import compose_symbol_text, embed_fingerprint, embedder_or_reason, get_embedder
     except Exception:
         result.warnings.append("semantic requested but search.semantic import failed; skipped")
         return
     embedder = get_embedder(embed_model)
     if embedder is None:
-        result.warnings.append(
-            "semantic requested but no embedding backend installed "
-            "(pip install 'reflens[semantic]'); lexical search still works"
-        )
+        reason = embedder_or_reason(embed_model)[1]
+        result.warnings.append(f"semantic requested but unavailable: {reason}; lexical search still works")
         return
     dim = embedder.dim
     fingerprint = embed_fingerprint(embedder)

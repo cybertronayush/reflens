@@ -16,6 +16,7 @@ from .digest import build_digest, render_digest
 from .graph import neighbors as _neighbors
 from .models import Hit
 from .search import search as _search
+from .search import search_with_diagnostics as _search_diag
 from .store import BlobStore, Database
 
 DEFAULT_READ_MAX_LINES = 1500
@@ -170,6 +171,15 @@ class Repo:
         # Query with the SAME embedding model the index was built with.
         embed_model = (self.db.get_meta("config") or {}).get("embed_model")
         return _search(
+            self.db, query, k=k, mode=mode, embed_model=embed_model, diversify=diversify
+        )
+
+    def search_with_diagnostics(
+        self, query: str, *, k: int = 10, mode: str = "auto", diversify: bool = False
+    ) -> "tuple[list[Hit], list[str]]":
+        """``search`` plus request-local warnings (semantic degraded this search)."""
+        embed_model = (self.db.get_meta("config") or {}).get("embed_model")
+        return _search_diag(
             self.db, query, k=k, mode=mode, embed_model=embed_model, diversify=diversify
         )
 

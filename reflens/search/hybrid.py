@@ -149,33 +149,51 @@ def _snippet(text: str) -> str:
 
 
 def _semantic_symbol_hits(
-    db: Database, query: str, limit: int, model: Optional[str], strict: bool = False
+    db: Database, query: str, limit: int, model: Optional[str],
+    *, strict: bool = False, warnings: Optional[list] = None,
 ) -> list[Hit]:
-    """Rank symbols by cosine over the symbol-surface embeddings -> Hit list."""
+    """Rank symbols by cosine over the symbol-surface embeddings -> Hit list.
+
+    Failure policy (request-local): with ``strict`` (explicit mode='semantic')
+    any inability to run raises SemanticUnavailable; otherwise a controlled
+    reason is appended to ``warnings`` and lexical results still return. An index
+    with no vectors is a normal lexical-only index in auto mode (quiet).
+    """
+    from .semantic import (
+        REASON_DIM_MISMATCH, REASON_INFERENCE_FAILED, REASON_NO_VECTORS,
+        REASON_NOT_INSTALLED, SemanticUnavailable, embedder_or_reason,
+    )
+
+    def fail(reason: str) -> list[Hit]:
+        if strict:
+            raise SemanticUnavailable(f"semantic search unavailable: {reason}")
+        if warnings is not None:
+            warnings.append(reason)
+        return []
+
     if not db.has_embeddings():
+        if strict:
+            raise SemanticUnavailable(f"semantic search unavailable: {REASON_NO_VECTORS}")
         return []
     try:
         import numpy as np  # type: ignore
     except Exception:
-        return []
-    from .semantic import SemanticUnavailable, get_embedder, last_error
+        return fail(REASON_NOT_INSTALLED)
 
-    embedder = get_embedder(model)
+    embedder, reason = embedder_or_reason(model)
     if embedder is None:
-        if strict:
-            raise SemanticUnavailable(
-                f"semantic search unavailable: {last_error()}. "
-                "Index has vectors; fix the backend or use mode='lexical'."
-            )
-        return []
+        return fail(reason or REASON_NOT_INSTALLED)
     units, ids, matrix = _load_vectors(db, np)
     if matrix is None or not ids:
         return []
-    qvec = np.frombuffer(embedder.embed_query(query), dtype="float32")
+    try:
+        qvec = np.frombuffer(embedder.embed_query(query), dtype="float32")
+    except Exception:
+        return fail(REASON_INFERENCE_FAILED)
     if matrix.shape[1] != qvec.shape[0]:
         # Index built with a different-dimension embedding model than the one
-        # loaded now — degrade to lexical instead of raising on the matmul.
-        return []
+        # loaded now: never raise on the matmul.
+        return fail(REASON_DIM_MISMATCH)
     sims = matrix @ qvec  # vectors are L2-normalized => dot == cosine
     top = np.argsort(-sims)[:limit]
     sym_ids = [ids[i] for i in top if units[i] == "symbol"]
@@ -202,9 +220,26 @@ def search(
     embed_model: Optional[str] = None,
     diversify: bool = False,
 ) -> list[Hit]:
+    return search_with_diagnostics(
+        db, query, k=k, mode=mode, embed_model=embed_model, diversify=diversify
+    )[0]
+
+
+def search_with_diagnostics(
+    db: Database,
+    query: str,
+    *,
+    k: int = 10,
+    mode: str = "auto",
+    embed_model: Optional[str] = None,
+    diversify: bool = False,
+) -> "tuple[list[Hit], list[str]]":
+    """Like ``search`` but also returns request-local warnings (e.g. semantic
+    degraded to lexical-only for THIS search). Empty list when nothing degraded."""
+    warnings: list[str] = []
     query = (query or "").strip()
     if not query:
-        return []
+        return [], warnings
     pool = max(k * 3, 20)
     use_lexical = mode in ("auto", "lexical", "hybrid")
     use_semantic = mode in ("auto", "semantic", "hybrid")
@@ -228,7 +263,9 @@ def search(
         ])
 
     if use_semantic:
-        sem = _semantic_symbol_hits(db, query, pool, embed_model, strict=(mode == "semantic"))
+        sem = _semantic_symbol_hits(
+            db, query, pool, embed_model, strict=(mode == "semantic"), warnings=warnings
+        )
         if sem:
             ranked_lists.append(sem)
 
@@ -254,5 +291,5 @@ def search(
         out.append(h)
     out.sort(key=lambda h: h.score, reverse=True)
     if diversify:
-        return _mmr_select(out, k)
-    return out[:k]
+        return _mmr_select(out, k), warnings
+    return out[:k], warnings
